@@ -6,7 +6,10 @@ Replaces the keyboard_runner terminal during recording sessions:
   - status lights for the Franka controller, Rokoko, retargeter, ORCA hand, cameras and logger
   - live previews of the front and wrist cameras
   - buttons for move-to-init, resume/pause teleop, record, stop, save, discard
+  - Move to init pauses teleop and the retargeter first, then calls move2init; the initial pose is
+    the one the teleop node commands on /<side>/arm/end_effector_pose_cmd
   - Record is blocked unless the arm is at the initial pose (within --init-tol-cm / --init-tol-deg)
+    and while the Franka is in reflex or user_stopped mode
   - Franka reflex detection (from a franka_msgs/FrankaState topic): stops the recording,
     pauses teleop and shows a red banner until the robot leaves reflex mode
   - a per-session CSV log (one row per demo)
@@ -69,22 +72,33 @@ def parse_args(argv=None):
                    help="logger config file in experiments/cfgs/logger/")
     p.add_argument("--init-pose", type=float, nargs=7, metavar=("X", "Y", "Z", "QX", "QY", "QZ", "QW"),
                    default=None,
-                   help="initial end-effector pose. If not given, the GUI learns it after each "
-                        "successful 'Move to init' (once the arm has stopped moving)")
+                   help="fixed initial end-effector pose for the Record check. If not given, the GUI "
+                        "uses the pose the teleop node commands after each successful 'Move to init'")
     p.add_argument("--init-tol-cm", type=float, default=2.0,
                    help="max position distance from the initial pose to allow Record (cm)")
-    p.add_argument("--init-tol-deg", type=float, default=5.0,
-                   help="max orientation difference from the initial pose to allow Record (degrees)")
-    p.add_argument("--run-length", type=float, default=180.0,
-                   help="automatic stop after this many seconds of recording (default 180 = 3:00; 0 = off)")
+    p.add_argument("--init-tol-deg", type=float, default=10.0,
+                   help="max orientation difference from the initial pose to allow Record (degrees); "
+                        "10 because the Franka controller stops a repeatable ~6-7 deg short of the init "
+                        "orientation with the ORCA hand")
+    p.add_argument("--run-length", type=float, default=60.0,
+                   help="automatic stop after this many seconds of recording (default 60 = 1:00; 0 = off)")
     p.add_argument("--franka-state-topic", default=None,
                    help="topic with franka_msgs/FrankaState (default: found automatically by type)")
     return p.parse_args(argv)
 
 
+MOCK_DOMAIN_ID = "42"
+
+
 def setup_ros_env(mock):
-    """Same settings as every terminal in the team notes. Not forced in mock mode."""
-    if not mock:
+    """Same settings as every terminal in the team notes.
+
+    Mock mode is forced onto its own domain and localhost only: its fake services and its
+    fake arm command must never reach the real robot (which uses ROS_DOMAIN_ID=7)."""
+    if mock:
+        os.environ["ROS_DOMAIN_ID"] = MOCK_DOMAIN_ID
+        os.environ["ROS_LOCALHOST_ONLY"] = "1"
+    else:
         os.environ.setdefault("ROS_DOMAIN_ID", "7")
         os.environ.setdefault("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
 
@@ -198,6 +212,89 @@ def franka_state_summary(msg):
     return name, errors
 
 
+# Modes in which the arm must not be commanded (Move to init and Record are blocked).
+FRANKA_BLOCKING = {"reflex": "in reflex mode", "user_stopped": "user-stopped (emergency stop pressed)"}
+
+
+def franka_mode_level(mode):
+    """Status colour for a Franka mode: 'ok' (idle/move), 'down' (reflex/user_stopped), else 'slow'."""
+    if mode in ("idle", "move"):
+        return "ok"
+    if mode in FRANKA_BLOCKING:
+        return "down"
+    return "slow"
+
+
+# Copy of the start_target in experiments/run_teleop_rokoko.py (move2init_callback), as
+# (position, quaternion x y z w). Only used to warn when the node's command differs from it:
+# the GUI's reference is always the pose the teleop node actually commands.
+TELEOP_INIT_POSES = {
+    "right": (np.array([0.45, 0.0, 0.2]), np.array([1.0, 0.0, 0.0, 0.0])),
+    "left": (np.array([0.40, 0.36, 0.2]), np.array([1.0, 0.0, 0.0, 0.0])),
+}
+
+# move2init/pause answer success=False with an empty message, so say what that means.
+REFUSAL_HINTS = {
+    "pause": "the teleop node is not ready: it has not received an arm pose yet "
+             "(is the Franka controller running?)",
+    "move2init": "the teleop node refuses move2init while teleop is running or before it has "
+                 "received an arm pose",
+}
+
+
+def settle_start(now):
+    """State for settle_step, created when move2init has answered success."""
+    return {"since": now, "cmd": None, "last": None, "still_since": None}
+
+
+def settle_step(s, now, arm, cmd, tol_m, tol_deg, still_s=1.0, fail_still_s=3.0,
+                cmd_timeout=3.0, timeout=30.0, eps_m=0.0005, eps_deg=0.2):
+    """Confirms Move to init. Call about every 0.2 s.
+
+    arm: latest measured end-effector pose (pos, quat) or None.
+    cmd: first pose the teleop node commanded after move2init was called, or None.
+    Returns ("wait", text), ("ok", init pose = cmd) or ("fail", reason). Updates s.
+    The reference is always the commanded pose, never wherever the arm stands."""
+    if s["cmd"] is None and cmd is not None:
+        s["cmd"] = cmd
+    if s["cmd"] is None:
+        if now - s["since"] > cmd_timeout:
+            return "fail", (f"no init pose was commanded on the arm command topic within "
+                            f"{cmd_timeout:g} s after move2init")
+        return "wait", "waiting for the init command"
+    if arm is None:
+        if now - s["since"] > timeout:
+            return "fail", "no end-effector pose received from the Franka controller"
+        return "wait", "no arm pose yet"
+    if s["last"] is None:
+        s["still_since"] = now
+    else:
+        dpos, dang = pose_distance(arm[0], arm[1], s["last"][0], s["last"][1])
+        if dpos > eps_m or dang > eps_deg:
+            s["still_since"] = now
+    s["last"] = arm
+    still = now - s["still_since"]
+    dpos, dang = pose_distance(arm[0], arm[1], s["cmd"][0], s["cmd"][1])
+    within = dpos <= tol_m and dang <= tol_deg
+    if within and still >= still_s:
+        return "ok", s["cmd"]
+    if not within and still >= fail_still_s:
+        return "fail", (f"the arm stopped {dpos * 100:.1f} cm / {dang:.0f}° from the commanded init "
+                        f"pose (allowed {tol_m * 100:g} cm / {tol_deg:g}°). Is the Franka "
+                        f"controller running and the robot not stopped?")
+    if now - s["since"] > timeout:
+        return "fail", f"the arm did not come to rest at the init pose within {timeout:g} s"
+    return "wait", f"moving… {dpos * 100:.1f} cm {dang:.0f}°"
+
+
+def dir_size(path):
+    """Total size in bytes of the files directly in `path` (0 if missing)."""
+    try:
+        return sum(e.stat().st_size for e in os.scandir(path) if e.is_file())
+    except OSError:
+        return 0
+
+
 def fmt_time(seconds):
     """Seconds -> 'mm:ss'."""
     t = max(0, int(seconds))
@@ -263,7 +360,7 @@ def main(argv=None):
     from std_srvs.srv import Trigger, SetBool
 
     from python_qt_binding.QtCore import Qt, QObject, QTimer, QProcess, Signal
-    from python_qt_binding.QtGui import QImage, QPixmap, QKeySequence
+    from python_qt_binding.QtGui import QImage, QPixmap, QKeySequence, QPainter, QColor, QFont, QPen
     from python_qt_binding.QtWidgets import (
         QApplication, QMainWindow, QWidget, QLabel, QLineEdit, QComboBox, QPushButton,
         QHBoxLayout, QVBoxLayout, QGridLayout, QGroupBox, QTableWidget, QTableWidgetItem,
@@ -292,6 +389,9 @@ def main(argv=None):
         "Wrist cam": (args.wrist_topic, 5.0, True),
     }
     CRITICAL = ["Franka arm", "ORCA hand", "Front cam", "Wrist cam"]
+    # the teleop node publishes the init pose here once when move2init succeeds
+    ARM_CMD_TOPIC = f"/{side}/arm/end_effector_pose_cmd"
+    from geometry_msgs.msg import PoseStamped
 
     # ---------------- Qt <-> ROS bridge ----------------
     class Bridge(QObject):
@@ -317,12 +417,34 @@ def main(argv=None):
             self.franka = (None, [])      # (mode name, active errors)
             self.franka_stamp = 0.0
             self.franka_topic = None
+            # first arm command received after mark_cmd() (= the init pose after move2init)
+            self.cmd_mark = None
+            self.cmd_after_mark = None
+            # reliable, so the single message move2init publishes is not dropped
+            self.create_subscription(PoseStamped, ARM_CMD_TOPIC, self._on_cmd, 10,
+                                     callback_group=self.cbg)
             self.create_timer(1.0, self._tick, callback_group=self.cbg)
             self.create_timer(0.1, self._fast_tick, callback_group=self.cbg)
 
         def get_arm_pose(self):
             with self.lock:
                 return self.arm_pose
+
+        def mark_cmd(self):
+            """Forget earlier arm commands; call right before move2init."""
+            with self.lock:
+                self.cmd_mark = time.monotonic()
+                self.cmd_after_mark = None
+
+        def get_cmd_after_mark(self):
+            with self.lock:
+                return self.cmd_after_mark
+
+        def _on_cmd(self, msg):
+            p = pose_from_msg(msg)
+            with self.lock:
+                if p is not None and self.cmd_mark is not None and self.cmd_after_mark is None:
+                    self.cmd_after_mark = p
 
         def _fast_tick(self):
             # reflex must be noticed quickly, not only once per second
@@ -440,11 +562,13 @@ def main(argv=None):
             self.raw_dir_fn = raw_dir_fn
             self.recording = False
             self.t0 = time.monotonic()
-            self.init_pos = np.array([0.45, 0.0, 0.35])
-            self.pos = self.init_pos + np.array([0.08, -0.05, 0.04])  # start away from init
+            # same init pose as run_teleop_rokoko.py; the arm starts away from it
+            self.init_pos, self.quat = TELEOP_INIT_POSES.get(side, TELEOP_INIT_POSES["right"])
+            self.pos = self.init_pos + np.array([0.08, -0.05, 0.04])
+            self.target = None             # last pose commanded on ARM_CMD_TOPIC
             self.teleop = False
-            self.going_home = False
             self.reflex_until = 0.0
+            self.user_stopped = False
             try:  # publish a FrankaState if franka_msgs is built in the workspace
                 from franka_msgs.msg import FrankaState
                 self.FrankaState = FrankaState
@@ -457,6 +581,7 @@ def main(argv=None):
             self.pub_front = self.create_publisher(Image, args.front_topic, 5)
             self.pub_wrist = self.create_publisher(Image, args.wrist_topic, 5)
             self.pub_pose = self.create_publisher(PoseStamped, WATCH["Franka arm"][0], 10)
+            self.pub_arm_cmd = self.create_publisher(PoseStamped, ARM_CMD_TOPIC, 10)
             self.pub_hand = self.create_publisher(JointState, WATCH["ORCA hand"][0], 10)
             self.pub_cmd = self.create_publisher(JointState, WATCH["Retargeter"][0], 10)
             self.pub_mano = self.create_publisher(Float32MultiArray, WATCH["Rokoko glove"][0], 10)
@@ -494,34 +619,50 @@ def main(argv=None):
             self.reflex_until = time.monotonic() + seconds
             self.get_logger().warn("[mock] simulated Franka reflex")
 
+        def toggle_user_stop(self):
+            self.user_stopped = not self.user_stopped
+            self.get_logger().warn(f"[mock] user stop {'pressed' if self.user_stopped else 'released'}")
+
         def _in_reflex(self):
             return time.monotonic() < self.reflex_until
+
+        def _stopped(self):
+            return self._in_reflex() or self.user_stopped
 
         def _state(self):
             msg = self.FrankaState()
             if hasattr(msg, "robot_mode"):
-                msg.robot_mode = 4 if self._in_reflex() else (2 if self.teleop or self.going_home else 1)
+                if self._in_reflex():
+                    msg.robot_mode = 4
+                elif self.user_stopped:
+                    msg.robot_mode = 5
+                else:
+                    msg.robot_mode = 2   # a controller is active (like multipanda while running)
             errs = getattr(msg, "current_errors", None)
             if errs is not None and hasattr(errs, "cartesian_reflex"):
                 errs.cartesian_reflex = self._in_reflex()
             self.pub_state.publish(msg)
 
+        def _pose_msg(self, pos, stamp):
+            pose = self.PoseStamped()
+            pose.header.stamp = stamp
+            pose.header.frame_id = "world"
+            pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(float, pos)
+            (pose.pose.orientation.x, pose.pose.orientation.y,
+             pose.pose.orientation.z, pose.pose.orientation.w) = map(float, self.quat)
+            return pose
+
         def _robot(self):
             now = self.get_clock().now().to_msg()
             t = time.monotonic() - self.t0
-            if not self._in_reflex():
-                if self.going_home:
-                    step = self.init_pos - self.pos
-                    self.pos = self.pos + 0.08 * step     # glide to init in about 1 s
-                    if np.linalg.norm(step) < 1e-4:
-                        self.going_home = False
-                elif self.teleop:                          # the "operator" moves the arm around
-                    self.pos = self.pos + 0.002 * np.array([np.cos(t), np.sin(0.7 * t), 0.3 * np.cos(0.5 * t)])
-            pose = self.PoseStamped()
-            pose.header.stamp = now
-            pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(float, self.pos)
-            pose.pose.orientation.w = 1.0
-            self.pub_pose.publish(pose)
+            if self.teleop:   # like the real node: stream commands while running
+                wobble = 0.05 * np.array([np.sin(t), np.sin(0.7 * t), 0.3 * np.sin(0.5 * t)])
+                self.target = self.init_pos + wobble
+                self.pub_arm_cmd.publish(self._pose_msg(self.target, now))
+            if self.target is not None and not self._stopped():
+                step = self.target - self.pos
+                self.pos = self.pos + (0.08 * step if np.linalg.norm(step) > 1e-4 else step)
+            self.pub_pose.publish(self._pose_msg(self.pos, now))
             js = self.JointState()
             js.header.stamp = now
             js.position = [0.0] * 17
@@ -532,6 +673,10 @@ def main(argv=None):
         def _make_srv(self, key):
             def handler(request, response):
                 self.get_logger().info(f"[mock] {key} called")
+                if key == "move2init" and self.teleop:
+                    # like run_teleop_rokoko.py: refuses while running, with an empty message
+                    response.success = False
+                    return response
                 if key == "start_rec":
                     self.recording = True
                 elif key == "stop_rec":
@@ -543,10 +688,9 @@ def main(argv=None):
                     name = dt.datetime.now().strftime("%Y%m%d_%H%M%S") + ".h5"
                     with open(os.path.join(folder, name), "wb") as f:
                         f.write(b"\0" * 2048)  # dummy file, NOT a real recording
-                elif key == "move2init":
-                    self.teleop = False
-                    self.going_home = True
-                    time.sleep(0.3)
+                elif key == "move2init":   # publishes the init pose once, like the real node
+                    self.target = self.init_pos.copy()
+                    self.pub_arm_cmd.publish(self._pose_msg(self.target, self.get_clock().now().to_msg()))
                 elif key == "resume":
                     self.teleop = True
                 elif key == "pause":
@@ -571,20 +715,25 @@ def main(argv=None):
             self.pending_since = 0.0
             self.last_size = {}
             self.launch_proc = None
+            self.launch_kind = None        # "record" | "teleop" while a GUI-started launch runs
             self.tool_proc = None
             self.tool_after = None
             self.last_status = {}
             self.log = None
             # initial-pose check
             self.init_ref = None           # (pos, quat) the arm must be at before Record
-            self.init_source = None        # "configured" | "learned"
+            self.init_source = None        # "configured" | "teleop node"
             if args.init_pose:
                 v = args.init_pose
                 self.init_ref = (np.array(v[:3]), np.array(v[3:]))
                 self.init_source = "configured"
-            self.settle = None             # learning the init pose after Move to init
+            self.init_chain = None         # Move to init step: "pause" | "retargeter" | "move2init"
+            self.settle = None             # confirming the init pose after move2init (settle_step)
+            self.last_init_fail = None     # reason the last Move to init was not confirmed
+            self.settle_text = ""
             self.at_init = (None, 0.0, 0.0)
-            # Franka reflex handling
+            # Franka reflex / user stop handling
+            self.franka_mode = None
             self.in_reflex = False
             self.stop_after_start = False
             self.autostop_warned = False
@@ -672,7 +821,9 @@ def main(argv=None):
             if args.mock:  # lets you test the reflex handling without a robot
                 sc = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
                 sc.activated.connect(lambda: self.mock_node and self.mock_node.trigger_reflex())
-                self.mock_shortcut = sc
+                sc2 = QShortcut(QKeySequence("Ctrl+Shift+E"), self)
+                sc2.activated.connect(lambda: self.mock_node and self.mock_node.toggle_user_stop())
+                self.mock_shortcuts = (sc, sc2)
             cams = QHBoxLayout()
             self.cam_views = {}
             for name in ("Front cam", "Wrist cam"):
@@ -718,7 +869,8 @@ def main(argv=None):
 
             info = QHBoxLayout()
             self.ed_note = QLineEdit()
-            self.ed_note.setPlaceholderText("Note for this demo, for example: cube far left, arena +10°")
+            self.ed_note.setPlaceholderText("Note for this run (arena is fixed during the run), "
+                                            "for example: arena 3 cm left, 7° cw; cube far left")
             self.lb_state = QLabel("idle")
             self.lb_timer = QLabel("00:00")
             self.lb_timer.setStyleSheet("font-size:20px;font-weight:bold")
@@ -809,10 +961,14 @@ def main(argv=None):
         def _update_buttons(self):
             st = self.state
             busy = st in ("starting", "recording", "unsaved", "saving")
-            self.bt_init.setEnabled(st == "idle" and not self.in_reflex)
-            self.bt_resume.setEnabled(st not in ("saving", "starting") and not self.in_reflex)
+            blocked = self.in_reflex or self.franka_mode in FRANKA_BLOCKING
+            init_busy = self.init_chain is not None
+            self.bt_init.setEnabled(st == "idle" and not blocked and not init_busy)
+            self.bt_resume.setEnabled(st not in ("saving", "starting") and not self.in_reflex
+                                      and not init_busy)
             self.bt_pause.setEnabled(st not in ("saving", "starting"))
-            self.bt_record.setEnabled(st == "idle" and not self.in_reflex)
+            self.bt_record.setEnabled(st == "idle" and not blocked and not init_busy
+                                      and self.settle is None)
             self.bt_stop.setEnabled(st == "recording")
             self.bt_save.setEnabled(st == "unsaved")
             self.bt_discard.setEnabled(st == "unsaved")
@@ -821,12 +977,17 @@ def main(argv=None):
             self.bt_launch_rec.setEnabled(not args.mock and not launch_running)
             self.bt_launch_tel.setEnabled(not args.mock and not launch_running)
             self.bt_launch_stop.setEnabled(launch_running and not busy)
+            self.bt_launch_stop.setText({"record": "Stop recording stack", "teleop": "Stop teleop test"}
+                                        .get(self.launch_kind, "Stop launch"))
             tools_ok = not args.mock and not busy and self.tool_proc is None
             for b in (self.bt_sync, self.bt_inspect, self.bt_copy):
                 b.setEnabled(tools_ok)
             self.lb_state.setText({"idle": "ready", "starting": "starting…", "recording": "RECORDING",
                                    "unsaved": "save or discard?", "saving": "saving…"}[st])
             self.lb_state.setStyleSheet("color:#c0392b;font-weight:bold" if st == "recording" else "")
+            for lab in self.cam_views.values():
+                lab.setStyleSheet("background:#222;color:#bbb;border-radius:6px"
+                                  + (";border:5px solid #dc0000" if st == "recording" else ""))
 
         # ---------- ROS callbacks (in Qt thread via signals) ----------
         def _on_image(self, name, data):
@@ -838,7 +999,37 @@ def main(argv=None):
             qimg = QImage(data.tobytes(), w, h, 3 * w, QImage.Format_RGB888).copy()
             pix = QPixmap.fromImage(qimg).scaled(lab.width(), lab.height(),
                                                  Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            if self.state == "recording":
+                self._draw_rec_overlay(pix)
             lab.setPixmap(pix)
+
+        def _draw_rec_overlay(self, pix):
+            """Red frame + blinking dot + 'RECORDING mm:ss' on a camera image while recording."""
+            elapsed = time.monotonic() - self.rec_started if self.rec_started else 0.0
+            blink_on = int(time.monotonic() * 2) % 2 == 0          # 1 Hz blink
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor(220, 0, 0), 8))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(4, 4, pix.width() - 8, pix.height() - 8)
+            font = QFont()
+            font.setBold(True)
+            font.setPixelSize(max(16, pix.height() // 14))
+            p.setFont(font)
+            text = f"RECORDING {fmt_time(elapsed)}"
+            th = font.pixelSize()
+            tw = p.fontMetrics().horizontalAdvance(text) if hasattr(p.fontMetrics(), "horizontalAdvance") \
+                else p.fontMetrics().width(text)
+            pad, dot = th // 2, th
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 170))
+            p.drawRoundedRect(14, 14, pad * 3 + dot + tw, th + pad * 2, 6, 6)
+            if blink_on:
+                p.setBrush(QColor(255, 30, 30))
+                p.drawEllipse(14 + pad, 14 + pad, dot, dot)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(14 + pad * 2 + dot, 14 + pad + th - th // 6, text)
+            p.end()
 
         def _on_status(self, st):
             self.last_status = st
@@ -863,8 +1054,10 @@ def main(argv=None):
                 dot.setStyleSheet(f"color:{colors['down']}")
                 val.setText("no data")
             else:
-                dot.setStyleSheet(f"color:{colors['down' if mode == 'reflex' else 'ok']}")
+                dot.setStyleSheet(f"color:{colors[franka_mode_level(mode)]}")
                 val.setText(mode)
+                val.setStyleSheet(f"color:{colors['down']};font-weight:bold"
+                                  if mode in FRANKA_BLOCKING else "")
                 val.setToolTip(f"{topic}\nerrors: {', '.join(errors) or 'none'}")
             try:
                 free = shutil.disk_usage(storage if os.path.isdir(storage) else os.path.expanduser("~")).free / 1e9
@@ -876,6 +1069,10 @@ def main(argv=None):
 
         def _on_service_done(self, tag, ok, message):
             self.msg(f"{tag}: {'ok' if ok else 'FAILED'} {message}")
+            if tag.startswith("init/") or tag == "move2init":
+                self._init_chain_step(tag, ok, message)
+                self._update_buttons()
+                return
             if tag == "start_rec":
                 if ok:
                     self.state = "recording"
@@ -887,10 +1084,6 @@ def main(argv=None):
                         self._stop()
                 else:
                     self.state = "idle"
-            elif tag == "move2init" and ok:
-                if self.init_source != "configured":
-                    self.settle = {"since": time.monotonic(), "last": None, "stable": 0}
-                    self.msg("Waiting for the arm to stop at the initial pose…")
             elif tag == "stop_rec":
                 self.rec_duration = time.monotonic() - (self.rec_started or time.monotonic())
                 self.state = "unsaved" if ok else "recording"
@@ -926,31 +1119,101 @@ def main(argv=None):
             self._update_init_check()
 
         # ---------- initial pose ----------
+        def _show_banner(self, text, color):
+            if self.in_reflex:   # the reflex banner has priority
+                return
+            self.banner.setText(text)
+            self.banner.setStyleSheet(f"background:{color};color:white;padding:8px;"
+                                      "border-radius:6px;font-weight:bold")
+            self.banner.setVisible(True)
+
+        def _init_failed(self, reason):
+            self.last_init_fail = reason
+            self.init_chain = None
+            self.settle = None
+            QApplication.beep()
+            self.msg(f"MOVE TO INIT NOT CONFIRMED: {reason}")
+            self._show_banner(f"MOVE TO INIT NOT CONFIRMED: {reason}", "#c0392b")
+            self._update_buttons()
+
+        def _init_chain_step(self, tag, ok, message):
+            """pause -> retargeter off -> move2init, each only after the previous answered."""
+            if self.init_chain is None:
+                return   # cancelled meanwhile
+            if tag == "init/pause":
+                if not ok:
+                    self._init_failed(f"pause refused: {message or REFUSAL_HINTS['pause']}")
+                    return
+                self.teleop_active = False
+                self.init_chain = "retargeter"
+                self.node.call("retargeter", SetBool.Request(data=False), "init/retargeter off")
+            elif tag == "init/retargeter off":
+                if not ok:   # the arm can still go home; the hand just keeps its last command
+                    self.msg("Warning: could not turn the retargeter off; continuing with move2init.")
+                self.init_chain = "move2init"
+                self.node.mark_cmd()   # only commands published after this count as the init pose
+                self.node.call("move2init", Trigger.Request(), "move2init")
+            elif tag == "move2init":
+                if not ok:
+                    self._init_failed(f"move2init refused: {message or REFUSAL_HINTS['move2init']}")
+                    return
+                self.init_chain = None
+                self.settle = settle_start(time.monotonic())
+                self.settle_text = "waiting for the init command"
+                self.msg("move2init accepted. Waiting for the arm to stop at the commanded init pose…")
+                self._show_banner("Moving to the initial pose…", "#e67e22")
+
+        def _settle_tick(self, pose):
+            status, info = settle_step(
+                self.settle, time.monotonic(), pose, self.node.get_cmd_after_mark(),
+                args.init_tol_cm / 100.0, args.init_tol_deg)
+            if status == "wait":
+                self.settle_text = info
+                return
+            self.settle = None
+            if status == "fail":
+                self._init_failed(info)
+                return
+            p, q = info
+            text = " ".join(f"{v:.3f}" for v in list(p) + list(q))
+            exp = TELEOP_INIT_POSES.get(side)
+            if exp is not None:
+                dpos, dang = pose_distance(p, q, *exp)
+                if dpos > 0.005 or dang > 1.0:
+                    self.msg(f"Note: the teleop node's init pose differs from the one copied in this GUI "
+                             f"({dpos * 100:.1f} cm, {dang:.0f}°). Using the teleop node's pose.")
+            if self.init_source == "configured":
+                dpos, dang = pose_distance(p, q, *self.init_ref)
+                self.msg(f"Arm at the teleop node's init pose ({text}); Record still checks the "
+                         f"--init-pose ({dpos * 100:.1f} cm, {dang:.0f}° away from it).")
+            else:
+                self.init_ref = (np.array(p, float), np.array(q, float))
+                self.init_source = "teleop node"
+                self.msg(f"Initial pose from the teleop node: {text}")
+            self._show_banner("Initial pose from the teleop node confirmed.", "#27ae60")
+            QTimer.singleShot(4000, self._hide_init_ok_banner)
+            self._update_buttons()
+
+        def _hide_init_ok_banner(self):
+            if not self.in_reflex and self.banner.text().startswith("Initial pose from"):
+                self.banner.setVisible(False)
+
         def _update_init_check(self):
             pose = self.node.get_arm_pose()
-            if self.settle is not None:              # learning the pose after Move to init
-                s = self.settle
-                if pose is not None and s["last"] is not None:
-                    dpos, dang = pose_distance(pose[0], pose[1], s["last"][0], s["last"][1])
-                    s["stable"] = s["stable"] + 1 if (dpos < 0.0005 and dang < 0.2) else 0
-                if pose is not None:
-                    s["last"] = pose
-                if s["stable"] >= 5:                 # still for about 1 s
-                    self.init_ref = (pose[0].copy(), pose[1].copy())
-                    self.init_source = "learned"
-                    self.settle = None
-                    p, q = self.init_ref
-                    self.msg("Initial pose learned: "
-                             + " ".join(f"{v:.4f}" for v in list(p) + list(q))
-                             + "  (pass these 7 numbers to --init-pose to fix it)")
-                elif time.monotonic() - s["since"] > 30:
-                    self.settle = None
-                    self.msg("The arm did not come to rest within 30 s after Move to init.")
-            dot, val = self.st_labels["At init"]
             if self.settle is not None:
+                self._settle_tick(pose)
+            if (self.settle is None and self.init_chain is None and self.banner.isVisible()
+                    and self.banner.text().startswith("Moving to the initial pose")):
+                self.banner.setVisible(False)   # move was cancelled (e.g. Resume) without a result
+            dot, val = self.st_labels["At init"]
+            if self.init_chain is not None:
                 self.at_init = (None, 0.0, 0.0)
                 dot.setStyleSheet("color:#e67e22")
-                val.setText("moving…")
+                val.setText(f"{self.init_chain}…")
+            elif self.settle is not None:
+                self.at_init = (None, 0.0, 0.0)
+                dot.setStyleSheet("color:#e67e22")
+                val.setText(self.settle_text)
             elif self.init_ref is None:
                 self.at_init = (None, 0.0, 0.0)
                 dot.setStyleSheet("color:#888")
@@ -968,8 +1231,27 @@ def main(argv=None):
 
         # ---------- Franka reflex ----------
         def _on_franka(self, mode, errors):
+            if mode != self.franka_mode:
+                was_stopped = self.franka_mode == "user_stopped"
+                self.franka_mode = mode
+                if mode == "user_stopped":
+                    self.msg("Franka is user-stopped (emergency stop pressed): Move to init and Record "
+                             "are blocked.")
+                    if self.settle is not None or self.init_chain is not None:
+                        self._init_failed("the Franka was user-stopped")
+                    self._show_banner("Franka user-stopped (emergency stop pressed): Move to init "
+                                      "and Record are blocked until it is released.", "#c0392b")
+                elif was_stopped:
+                    self.msg(f"Franka user stop released (now: {mode}). Press Move to init.")
+                    if not self.in_reflex:
+                        self.banner.setVisible(False)
+                self._update_buttons()
             if mode == "reflex" and not self.in_reflex:
                 self.in_reflex = True
+                if self.settle is not None or self.init_chain is not None:
+                    self.msg("Move to init cancelled by the reflex.")
+                    self.init_chain = None
+                    self.settle = None
                 QApplication.beep()
                 when = ""
                 if self.state == "recording" and self.rec_started:
@@ -1027,20 +1309,46 @@ def main(argv=None):
             self._update_buttons()
 
         # ---------- actions ----------
+        def _blocked_reason(self):
+            if self.in_reflex:
+                return "The Franka is in reflex mode. Recover it first."
+            if self.franka_mode in FRANKA_BLOCKING:
+                return f"The Franka is {FRANKA_BLOCKING[self.franka_mode]}. Release it first."
+            return None
+
         def _move_init(self):
-            if self.state != "idle":
+            if self.state != "idle" or self.init_chain is not None:
+                return
+            why = self._blocked_reason()
+            if why:
+                QMessageBox.warning(self, "Move to init", why)
                 return
             r = QMessageBox.question(
                 self, "Move to init",
-                "The arm will move to the fixed initial pose.\n\n"
+                "Teleop will be paused and the retargeter turned off, then the arm moves to the "
+                "teleop node's initial pose.\n\n"
                 "Is the path clear and is someone at the emergency stop?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if r == QMessageBox.Yes:
-                self.node.call("move2init", Trigger.Request(), "move2init")
+            if r != QMessageBox.Yes:
+                return
+            if self.init_source != "configured":
+                self.init_ref = None      # never keep a reference from an earlier move
+                self.init_source = None
+            self.settle = None
+            self.last_init_fail = None
+            if not self.in_reflex:
+                self.banner.setVisible(False)
+            self.init_chain = "pause"
+            self._update_buttons()
+            self.node.call("pause", Trigger.Request(), "init/pause")
 
         def _resume(self):
-            if self.state in ("saving", "starting"):
+            if self.state in ("saving", "starting") or self.init_chain is not None:
                 return
+            if self.settle is not None:
+                self.settle = None
+                self.msg("Move to init cancelled: teleop resumed before the arm reached the init pose.")
+                self._update_buttons()
             self.node.call("resume", Trigger.Request(), "resume")
             self.node.call("retargeter", SetBool.Request(data=True), "retargeter on")
 
@@ -1053,13 +1361,17 @@ def main(argv=None):
         def _record(self):
             if self.state != "idle" or not self.log:
                 return
-            if self.in_reflex:
-                QMessageBox.warning(self, "Franka reflex", "The Franka is in reflex mode. Recover it first.")
+            why = self._blocked_reason()
+            if why:
+                QMessageBox.warning(self, "Franka stopped", why)
                 return
             at, dpos, dang = self.at_init
             if at is not True:
-                if self.settle is not None:
+                if self.init_chain is not None or self.settle is not None:
                     why = "The arm is still moving to the initial pose. Wait until it stops."
+                elif self.init_ref is None and self.last_init_fail:
+                    why = (f"The last Move to init was not confirmed:\n{self.last_init_fail}\n\n"
+                           "Fix the cause and press Move to init again.")
                 elif self.init_ref is None:
                     why = "The initial pose is not known yet. Press Move to init first."
                 elif at is None:
@@ -1101,11 +1413,17 @@ def main(argv=None):
             self.node.call("save_rec", Trigger.Request(), "save_rec")
 
         def _discard(self):
-            # keyboard_runner discards by simply not calling save_recording.
+            # keyboard_runner discards by simply not calling save_recording. The logger keeps the
+            # rosbag in <dataset>/rosbag2 until the next start_recording deletes it.
             if self.state != "unsaved":
                 return
             self.pending_note = self.ed_note.text()
             self._finish_demo("discarded", "")
+            bag = os.path.join(self._raw_dir(), "rosbag2")
+            size = dir_size(bag)
+            if size:
+                self.msg(f"Discarded. The rosbag ({size / 1e9:.1f} GB) stays in {bag} until the next "
+                         f"Record deletes it.")
 
         # ---------- launch files ----------
         def _start_launch(self, which):
@@ -1134,6 +1452,7 @@ def main(argv=None):
             proc.finished.connect(self._launch_finished)
             proc.start("ros2", cmd)
             self.launch_proc = proc
+            self.launch_kind = which
             self.msg("started: ros2 " + " ".join(cmd))
             self._update_buttons()
 
@@ -1148,6 +1467,7 @@ def main(argv=None):
         def _launch_finished(self, *_):
             self.msg("launch exited")
             self.launch_proc = None
+            self.launch_kind = None
             self._update_buttons()
 
         def _pipe(self, proc, prefix):
@@ -1239,7 +1559,8 @@ def main(argv=None):
         mock = MockRobot(win._raw_dir)
         executor.add_node(mock)
         win.mock_node = mock
-        win.msg("Mock: press Ctrl+Shift+R to simulate a Franka reflex"
+        win.msg(f"Mock (ROS_DOMAIN_ID={MOCK_DOMAIN_ID}, localhost only): Ctrl+Shift+R simulates a "
+                "Franka reflex, Ctrl+Shift+E toggles the user stop"
                 + ("" if mock.FrankaState else " (needs franka_msgs, not found: reflex test off)"))
 
     spin = threading.Thread(target=executor.spin, daemon=True)
