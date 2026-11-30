@@ -46,8 +46,8 @@ anchor_name: palm # all transformations are relative to the anchor frame
 
 gc_limits_lower : [
   -65.0,  # wrist
-  -45.0,  # thumb_cmc
-  -18.0,  # thumb_abd
+  -45.0,  # thumb_cmc   LOCKED (TM servo), was -45.0
+  -18.0,  # thumb_abd   LOCKED (TM servo), was -18.0
   -25.0,  # thumb_mcp
   -15.0,  # thumb_dip
   -25.0,  # index_abd
@@ -66,8 +66,8 @@ gc_limits_lower : [
 
 gc_limits_upper : [
   35.0,   # wrist
-  33.0,   # thumb_cmc
-  55.0,   # thumb_abd
+  -45.0,  # thumb_cmc   LOCKED (TM servo), was 33.0
+  -18.0,  # thumb_abd   LOCKED (TM servo), was 55.0
   100.0,  # thumb_mcp
   107.0,  # thumb_dip
   30.0,   # index_abd

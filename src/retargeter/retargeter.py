@@ -656,6 +656,25 @@ class Retargeter:
         loss = torch.sum((d_mano_thumb2indextip - d_thumb2indextip)**2) / (d_mano_thumb2indextip + 1e-2) # normalized loss
         return loss
 
+    def loss_joint_angle_tracking(self, robot_joints: torch.Tensor, mano_points: torch.Tensor, **joints) -> torch.Tensor:
+        """
+        Make a robot joint copy the human bend angle at one MANO keypoint.
+        joints: {robot_joint_name: [[i_prev, i_joint, i_next], weight]}, indices into the 22 MANO points
+        (0 forearm, 1 wrist, thumb 2-5 = cmc/mcp/ip/tip, index 6-9, middle 10-13, ring 14-17, pinky 18-21).
+        e.g. thumb_dip: [[3, 4, 5], 1.0]  -> robot thumb_dip follows the human thumb IP bend.
+        Error is in radians squared, like zero_regularizor.
+        """
+        loss = torch.tensor(0.0).to(self.device)
+        for joint_name, (idx, weight) in joints.items():
+            a, b, c = idx
+            u = mano_points[b] - mano_points[a]
+            v = mano_points[c] - mano_points[b]
+            cos = torch.sum(u * v) / (torch.norm(u) * torch.norm(v) + 1e-9)
+            human = torch.acos(torch.clamp(cos, -1.0, 1.0))  # 0 = straight
+            robot = robot_joints[self.tendon_names.index(joint_name)] / (180 / np.pi)
+            loss = loss + weight * (robot - human) ** 2
+        return loss
+
     def loss_virtual_coupling(self, robot_joints: torch.Tensor, mano_points: torch.Tensor, **couplings) -> torch.Tensor:
         """
         Loss function for the virtual coupling.

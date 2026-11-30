@@ -14,13 +14,19 @@ loss_func_cfg:
       ring_abd:    [0, 1.0]
       pinky_abd:   [0, 1.0]
       thumb_abd:   [0.7, 0.25]
-      thumb_mcp:   [0.7, 0.25]
+      thumb_mcp:   [0.35, 2.0]   # ~20 deg; was [0.7, 0.25]. With thumb_cmc/abd locked the thumb otherwise curls ~90 deg into the palm
       wrist:       [0, 2.0]
-  # virtual_coupling:
-  #   weight: 1.0
-  #   kwargs:
+  # Robot thumb_dip copies the human thumb IP bend (MANO points 3-4-5 = thumb mcp, ip, tip).
+  # Replaces the thumb2 coupling below, which forced thumb_dip = thumb_mcp (tip always bent ~40 deg).
+  joint_angle_tracking:
+    weight: 0.03
+    kwargs:
+      thumb_dip: [[3, 4, 5], 1.0]
+  virtual_coupling:
+    weight: 0.2
+    kwargs: {}   # keep {} when every coupling is commented out (empty kwargs crashes the loss)
   #     "thumb1":
-  #       - 5.0 # thumb base vs pp2mp
+  #       - 1.0 # thumb base vs pp2mp
   #       - [[1.0,  thumb_abd], [-0.2,  thumb_mcp]]
   #     "thumb2":
   #       - 1.0 # thumb pp2mp vs mp2dp

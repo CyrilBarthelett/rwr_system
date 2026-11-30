@@ -1,27 +1,28 @@
 # MANO -> URDF alignment adjustments for orcahand_v2 (right hand).
 # Started from the orcahand_v1b values. Tune them for your hand with retargeter_config_helper.launch.py,
 # or fit them to collected data with src/retargeter/retargeter_calibration.py.
+# Last fit: 20261130_205112 by fit_mano_adjustments.py, labels: 0-2:open 3-5:fist 6-8:pinch_index 9-11:pinch_middle 12-14:spread 15-16:check   groups: all,fingers,thumb   reg: 0.03   joint error 14.5 -> 6.0 deg
 all:
-  translation : [0.0, 0.0, -0.01]
-  rotation : [0.2, 0.0, -0.1]
-  scale : [1.0, 0.7, 1.0]
+  translation : [-0.0058, -0.0002, 0.0081]
+  rotation : [-0.1130, 0.1126, -0.1228]
+  scale : [1.0621, 0.9842, 0.7953]
 thumb:
-  translation : [0.0, 0.0, 0.0]
-  rotation : [0.0, 0.0, 0.0]
-  scale : [1.0, 1.0, 1.0]
+  translation : [-0.0006, -0.0072, -0.0001]
+  rotation : [0.0355, -0.0018, 0.0327]
+  scale : [0.9673, 0.9673, 0.9673]
 index:
-  translation : [0.0, 0.0, 0.0]
-  rotation : [0.0, 0.0, -0.3]
-  scale : [1.0, 1.0, 1.0]
+  translation : [0.0000, 0.0000, 0.0000]
+  rotation : [-0.0853, 0.0000, -0.3008]
+  scale : [0.9101, 0.9101, 0.9101]
 middle:
-  translation : [0.0, 0.0, 0.0]
-  rotation : [0.0, 0.0, -0.3]
-  scale : [1.0, 1.0, 1.0]
+  translation : [0.0000, 0.0000, 0.0000]
+  rotation : [-0.0767, 0.0000, -0.1366]
+  scale : [0.9013, 0.9013, 0.9013]
 ring:
-  translation : [0.0, 0.0, 0.0]
-  rotation : [0.0, 0.0, -0.3]
-  scale : [1.0, 1.0, 1.0]
-pinky: 
-  translation : [0.0, 0.0, 0.0]
-  rotation : [0.0, 0.0, -0.3]
-  scale : [1.0, 1.0, 1.0]
+  translation : [0.0000, 0.0000, 0.0000]
+  rotation : [-0.0563, 0.0000, 0.0131]
+  scale : [0.9369, 0.9369, 0.9369]
+pinky:
+  translation : [0.0000, 0.0000, 0.0000]
+  rotation : [-0.0106, 0.0000, 0.2135]
+  scale : [0.9181, 0.9181, 0.9181]
