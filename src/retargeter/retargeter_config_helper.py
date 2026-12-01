@@ -144,7 +144,12 @@ class RetargeterPlayerNode(Node):
             )
             self.keypoint_positions = None
         
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        # "" = auto (GPU if available). "cpu" is ~3.5x faster for this small problem (9 vs 32 ms per frame).
+        self.declare_parameter("retarget/device", "")
+        device = self.get_parameter("retarget/device").value or ("cuda" if torch.cuda.is_available() else "cpu")
+        if device == "cpu":
+            torch.set_num_threads(1)   # more threads do not help and would compete with the other nodes
+        self.get_logger().info(f"Retargeter device: {device}")
 
         self.retargeter = Retargeter(
             device=device, mjcf_filepath=mjcf_filepath, urdf_filepath=urdf_filepath,

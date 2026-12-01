@@ -33,6 +33,9 @@ class RetargeterNode(Node):
         self.declare_parameter("retarget/mano_adjustments", "")
         self.declare_parameter("retarget/retargeter_cfg", "")
         self.declare_parameter("retarget/joint_angle_mea", 0.7)
+        # > 0: time-based low-pass with this time constant [s], independent of the output rate.
+        # 0: old behaviour, joint_angle_mea per message (smooths less the faster the node runs).
+        self.declare_parameter("retarget/smoothing_tau", 0.0)
         self.declare_parameter("retarget/optimizer", "RMSprop")
         self.declare_parameter("enable_at_start", True)
         self.declare_parameter("debug", True)
@@ -70,6 +73,8 @@ class RetargeterNode(Node):
             optimizer = "RMSprop"
 
         self._joint_angle_mea = self.get_parameter("retarget/joint_angle_mea").value
+        self._smoothing_tau = float(self.get_parameter("retarget/smoothing_tau").value)
+        self._last_smooth_t = None
         self._joint_angles = 0.0
 
         debug = self.get_parameter("debug").value
@@ -79,7 +84,12 @@ class RetargeterNode(Node):
             Float32MultiArray, f"/ingress/{self.hand_chirality}/mano", self.ingress_mano_cb, 5
         )
         
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        # "" = auto (GPU if available). "cpu" is ~3.5x faster for this small problem (9 vs 32 ms per frame).
+        self.declare_parameter("retarget/device", "")
+        device = self.get_parameter("retarget/device").value or ("cuda" if torch.cuda.is_available() else "cpu")
+        if device == "cpu":
+            torch.set_num_threads(1)   # more threads do not help and would compete with the other nodes
+        self.get_logger().info(f"Retargeter device: {device}")
 
         self.retargeter = Retargeter(
             device=device, mjcf_filepath=mjcf_filepath, urdf_filepath=urdf_filepath,
@@ -128,7 +138,15 @@ class RetargeterNode(Node):
 
             debug_dict = dict()
             joint_angles, debug_dict = self.retargeter.retarget(self.keypoint_positions, debug_dict)
-            self._joint_angles = joint_angles*self._joint_angle_mea + self._joint_angles*(1-self._joint_angle_mea)
+            if self._smoothing_tau > 0:
+                now = time.monotonic()
+                dt = 0.0 if self._last_smooth_t is None else now - self._last_smooth_t
+                self._last_smooth_t = now
+                a = 1.0 if self._last_smooth_t is None or dt <= 0 or isinstance(self._joint_angles, float) \
+                    else 1.0 - np.exp(-dt / self._smoothing_tau)
+            else:
+                a = self._joint_angle_mea
+            self._joint_angles = joint_angles*a + self._joint_angles*(1-a)
 
             if self.debug:
                 self.mano_hand_visualizer.generate_hand_markers(
