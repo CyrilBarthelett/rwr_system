@@ -82,6 +82,17 @@ def parse_args(argv=None):
                         "orientation with the ORCA hand")
     p.add_argument("--run-length", type=float, default=60.0,
                    help="automatic stop after this many seconds of recording (default 60 = 1:00; 0 = off)")
+    p.add_argument("--mode", choices=["continuous", "discrete"], default="continuous",
+                   help="continuous: 1-minute runs from the init pose (auto-stop). discrete: one pick & place "
+                        "per recording, each starting where the previous one ended (default continuous)")
+    p.add_argument("--temp-warn", type=float, default=60.0,
+                   help="hand motor temperature (deg C) from which the motors are listed in orange (default 60)")
+    p.add_argument("--temp-crit", type=float, default=68.0,
+                   help="hand motor temperature (deg C) from which a red banner is shown and new recordings "
+                        "are blocked until it is 3 deg below again (default 68; servos are rated for 70)")
+    p.add_argument("--recovery-service", default=None,
+                   help="franka_msgs/ErrorRecovery service used by 'Recover from reflex' "
+                        "(default /paco/<side>_error_recovery_service_server/error_recovery)")
     p.add_argument("--franka-state-topic", default=None,
                    help="topic with franka_msgs/FrankaState (default: found automatically by type)")
     return p.parse_args(argv)
@@ -207,9 +218,50 @@ def franka_state_summary(msg):
         if errs is None or not hasattr(errs, "get_fields_and_field_types"):
             continue
         for key in errs.get_fields_and_field_types():
-            if getattr(errs, key, False) is True and key not in errors:
-                errors.append(key)
-    return name, errors
+            if getattr(errs, key, False) is not True or key in errors:
+                continue
+            # last_motion_errors stay set after the robot recovered: keep them apart from current ones
+            errors.append(key if field == "current_errors" else f"last: {key}")
+    return name, [e for e in errors if not (e.startswith("last: ") and e[6:] in errors)]
+
+
+def split_franka_errors(errors):
+    """(current errors, errors of the last motion) from franka_state_summary's list."""
+    return ([e for e in errors if not e.startswith("last: ")],
+            [e[6:] for e in errors if e.startswith("last: ")])
+
+
+# Joint order of the /<side>/hand/* arrays (orca config joint_ids = scheme_orcahand_v2.yaml order).
+HAND_JOINTS = ["wrist", "thumb_cmc", "thumb_abd", "thumb_mcp", "thumb_dip",
+               "index_abd", "index_mcp", "index_pip", "middle_abd", "middle_mcp", "middle_pip",
+               "ring_abd", "ring_mcp", "ring_pip", "pinky_abd", "pinky_mcp", "pinky_pip"]
+
+
+def motor_temp_status(temps, warn, crit, names=HAND_JOINTS):
+    """Hand motor temperatures [deg C] -> (level, max_temp, hot).
+
+    level: 'none' (no valid reading), 'ok', 'warn' (>= warn) or 'hot' (>= crit).
+    hot: [(joint name, temp)] for every motor >= warn, hottest first.
+    0 / NaN entries are motors that did not answer and are ignored.
+    """
+    vals = []
+    for i, t in enumerate(temps or []):
+        try:
+            t = float(t)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(t) and t > 0:
+            vals.append((names[i] if i < len(names) else f"motor {i + 1}", t))
+    if not vals:
+        return "none", None, []
+    mx = max(t for _, t in vals)
+    hot = sorted([(n, t) for n, t in vals if t >= warn], key=lambda x: -x[1])
+    return ("hot" if mx >= crit else "warn" if mx >= warn else "ok"), mx, hot
+
+
+def fmt_hot(hot, limit=6):
+    """[(name, temp)] -> 'index_mcp 69 °C, thumb_mcp 66 °C'."""
+    return ", ".join(f"{n} {t:.0f} °C" for n, t in hot[:limit]) + (" …" if len(hot) > limit else "")
 
 
 # Modes in which the arm must not be commanded (Move to init and Record are blocked).
@@ -310,18 +362,70 @@ def newest_file(paths):
     return max(paths, key=os.path.getmtime) if paths else None
 
 
+MODES = {"continuous": "Continuous (1 min)", "discrete": "Discrete (pick & place)"}
+
+
+def discrete_numbering(start_at_init, last_chain, last_step):
+    """(chain, step) of the next discrete recording.
+
+    A recording that starts at the init pose opens a new chain (sequence) at step 1; one that
+    starts where the previous recording ended continues the chain.
+    """
+    if start_at_init or last_chain <= 0:
+        return last_chain + 1, 1
+    return last_chain, last_step + 1
+
+
+def last_chain_step(rows):
+    """Highest chain number in the session log rows and the last step recorded in it."""
+    chain, step = 0, 0
+    for r in rows:
+        try:
+            c, k = int(r.get("chain") or 0), int(r.get("step") or 0)
+        except ValueError:
+            continue
+        if c > chain or (c == chain and k > step):
+            chain, step = c, k
+    return chain, step
+
+
+def mode_tag(row):
+    """Short label for the table: 'cont.' or 'P&P 3.2' (chain.step)."""
+    if row.get("mode") == "discrete":
+        return f"P&P {row.get('chain', '?')}.{row.get('step', '?')}"
+    return "cont." if row.get("mode") == "continuous" else ""
+
+
 class SessionLog:
     """One CSV row per demo, stored next to (not inside) the raw folder so sync ignores it."""
 
     FIELDS = ["index", "time", "status", "file", "size_mb", "duration_s",
-              "dataset", "color", "operator", "note"]
+              "dataset", "color", "operator", "note", "mode", "chain", "step", "start"]
 
     def __init__(self, storage, dataset):
         self.path = os.path.join(storage, f"{dataset}_session_log.csv")
         self.rows = []
         if os.path.isfile(self.path):
             with open(self.path, newline="") as f:
-                self.rows = list(csv.DictReader(f))
+                reader = csv.DictReader(f)
+                self.rows = list(reader)
+                header = reader.fieldnames or []
+            if header != self.FIELDS:
+                self._upgrade(header)
+
+    def _upgrade(self, header):
+        """Rewrite an older log with the current columns (old rows keep their values).
+
+        A copy of the old file is kept as <log>.bak; the new file replaces it atomically.
+        """
+        shutil.copy2(self.path, self.path + ".bak")
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=self.FIELDS, extrasaction="ignore")
+            w.writeheader()
+            for r in self.rows:
+                w.writerow({k: r.get(k, "") or "" for k in self.FIELDS})
+        os.replace(tmp, self.path)
 
     def add(self, **row):
         row = {k: row.get(k, "") for k in self.FIELDS}
@@ -379,6 +483,12 @@ def main(argv=None):
         "stop_rec": ("/demo_logger/stop_recording", Trigger),
         "save_rec": ("/demo_logger/save_recording", Trigger),
     }
+    try:   # the multipanda controller's error recovery (clears a Franka reflex)
+        from franka_msgs.srv import ErrorRecovery
+        SERVICES["recover"] = (args.recovery_service
+                               or f"/paco/{side}_error_recovery_service_server/error_recovery", ErrorRecovery)
+    except Exception:
+        ErrorRecovery = None
     # name -> (topic, minimum rate for "ok", is_camera)
     WATCH = {
         "Franka arm": (f"/{side}/arm/end_effector_pose", 10.0, False),
@@ -391,7 +501,9 @@ def main(argv=None):
     CRITICAL = ["Franka arm", "ORCA hand", "Front cam", "Wrist cam"]
     # the teleop node publishes the init pose here once when move2init succeeds
     ARM_CMD_TOPIC = f"/{side}/arm/end_effector_pose_cmd"
+    TEMP_TOPIC = f"/{side}/hand/motor_temperature"   # published by hand_control_node.py, 1 Hz
     from geometry_msgs.msg import PoseStamped
+    from std_msgs.msg import Float32MultiArray
 
     # ---------------- Qt <-> ROS bridge ----------------
     class Bridge(QObject):
@@ -423,12 +535,19 @@ def main(argv=None):
             # reliable, so the single message move2init publishes is not dropped
             self.create_subscription(PoseStamped, ARM_CMD_TOPIC, self._on_cmd, 10,
                                      callback_group=self.cbg)
+            self.temps = (None, 0.0)      # (latest motor temperatures, receive time)
+            self.create_subscription(Float32MultiArray, TEMP_TOPIC, self._on_temps, 10,
+                                     callback_group=self.cbg)
             self.create_timer(1.0, self._tick, callback_group=self.cbg)
             self.create_timer(0.1, self._fast_tick, callback_group=self.cbg)
 
         def get_arm_pose(self):
             with self.lock:
                 return self.arm_pose
+
+        def _on_temps(self, msg):
+            with self.lock:
+                self.temps = (list(msg.data), time.monotonic())
 
         def mark_cmd(self):
             """Forget earlier arm commands; call right before move2init."""
@@ -510,6 +629,8 @@ def main(argv=None):
             with self.lock:
                 fresh = now - self.franka_stamp < 2.0
                 st["_franka"] = (self.franka[0] if fresh else None, list(self.franka[1]), self.franka_topic)
+                temps, t_temps = self.temps
+                st["_temps"] = temps if temps is not None and now - t_temps < 5.0 else None
             bridge.status.emit(st)
 
         def _make_cb(self, name, is_cam, type_str):
@@ -545,7 +666,7 @@ def main(argv=None):
                 try:
                     res = fut.result()
                     ok = getattr(res, "success", True)
-                    bridge.service_done.emit(tag, bool(ok), getattr(res, "message", ""))
+                    bridge.service_done.emit(tag, bool(ok), getattr(res, "message", "") or getattr(res, "error", ""))
                 except Exception as e:
                     bridge.service_done.emit(tag, False, str(e))
             future.add_done_callback(done)
@@ -585,6 +706,9 @@ def main(argv=None):
             self.pub_hand = self.create_publisher(JointState, WATCH["ORCA hand"][0], 10)
             self.pub_cmd = self.create_publisher(JointState, WATCH["Retargeter"][0], 10)
             self.pub_mano = self.create_publisher(Float32MultiArray, WATCH["Rokoko glove"][0], 10)
+            self.pub_temp = self.create_publisher(Float32MultiArray, TEMP_TOPIC, 10)
+            self.heat = {}                 # joint name -> extra deg C (tests: m.heat = {"index_mcp": 30})
+            self.create_timer(1.0, self._temps, callback_group=cbg)
             self.create_timer(1 / 15, self._cams, callback_group=cbg)
             self.create_timer(1 / 50, self._robot, callback_group=cbg)
             for key, (srv_name, srv_type) in SERVICES.items():
@@ -630,6 +754,8 @@ def main(argv=None):
             return self._in_reflex() or self.user_stopped
 
         def _state(self):
+            if getattr(self, "state_off", False):
+                return             # controller silent, like the real one can be after a reflex
             msg = self.FrankaState()
             if hasattr(msg, "robot_mode"):
                 if self._in_reflex():
@@ -651,6 +777,11 @@ def main(argv=None):
             (pose.pose.orientation.x, pose.pose.orientation.y,
              pose.pose.orientation.z, pose.pose.orientation.w) = map(float, self.quat)
             return pose
+
+        def _temps(self):
+            base = 38.0 + 2.0 * np.sin(time.monotonic() / 30.0)
+            self.pub_temp.publish(self.F32(data=[float(base + 0.3 * i + self.heat.get(n, 0.0))
+                                                 for i, n in enumerate(HAND_JOINTS)]))
 
         def _robot(self):
             now = self.get_clock().now().to_msg()
@@ -691,12 +822,16 @@ def main(argv=None):
                 elif key == "move2init":   # publishes the init pose once, like the real node
                     self.target = self.init_pos.copy()
                     self.pub_arm_cmd.publish(self._pose_msg(self.target, self.get_clock().now().to_msg()))
+                elif key == "recover":
+                    self.reflex_until = 0.0
+                    self.state_off = False
                 elif key == "resume":
                     self.teleop = True
                 elif key == "pause":
                     self.teleop = False
                 if hasattr(response, "success"):
                     response.success = True
+                if hasattr(response, "message"):    # ErrorRecovery has 'error' instead
                     response.message = f"mock {key} ok"
                 return response
             return handler
@@ -730,8 +865,20 @@ def main(argv=None):
             self.init_chain = None         # Move to init step: "pause" | "retargeter" | "move2init"
             self.settle = None             # confirming the init pose after move2init (settle_step)
             self.last_init_fail = None     # reason the last Move to init was not confirmed
+            self.temp_hot = []             # [(joint, temp)] while a motor is >= --temp-crit (Record blocked)
+            self.temp_level = "none"
+            self._temp_logged = []
             self.settle_text = ""
             self.at_init = (None, 0.0, 0.0)
+            # recording mode (continuous / discrete pick & place)
+            self.mode = args.mode
+            self.capture_end_at = None     # discrete: when to store the end pose as the next start
+            self.recover_chain = None      # "pause" | "retargeter" | "recover" while recovering a reflex
+            self.franka_state_lost = False  # the Franka state stopped after having been received
+            self.franka_state_seen = False
+            self.franka_current_errors = []
+            self.franka_last_errors = []
+            self.rec_meta = {}             # mode/chain/step/start of the current recording
             # Franka reflex / user stop handling
             self.franka_mode = None
             self.in_reflex = False
@@ -743,6 +890,8 @@ def main(argv=None):
             self.setWindowTitle("RWR data collection" + ("  [MOCK]" if args.mock else ""))
             self._build_ui()
             self._open_log()
+            if self.mode == "discrete":
+                self._on_mode_changed()
             self._update_buttons()
 
             bridge.image.connect(self._on_image)
@@ -775,8 +924,18 @@ def main(argv=None):
             self.cb_color.addItems(["red", "blue", "yellow", "mixed"])
             self.ed_operator = QLineEdit()
             self.ed_operator.setPlaceholderText("Operator")
+            self.cb_mode = QComboBox()
+            for key, label in MODES.items():
+                self.cb_mode.addItem(label, key)
+            self.cb_mode.setCurrentIndex(list(MODES).index(args.mode))
+            self.cb_mode.setToolTip("Continuous: 1-minute runs, each from the init pose.\n"
+                                    "Discrete: one pick & place per recording (press Stop after placing);\n"
+                                    "the next one starts where the previous one ended. Move to init starts\n"
+                                    "a new sequence.")
+            self.cb_mode.currentIndexChanged.connect(lambda _i: self._on_mode_changed())
             self.lb_disk = QLabel("disk: ?")
-            for wdg, lab in ((self.ed_dataset, "Dataset"), (self.cb_color, "Color"), (self.ed_operator, "Operator")):
+            for wdg, lab in ((self.ed_dataset, "Dataset"), (self.cb_color, "Color"), (self.ed_operator, "Operator"),
+                             (self.cb_mode, "Mode")):
                 top.addWidget(QLabel(lab))
                 top.addWidget(wdg)
             top.addStretch(1)
@@ -789,7 +948,8 @@ def main(argv=None):
             box = QGroupBox("System status")
             grid = QGridLayout(box)
             self.st_labels = {}
-            names = list(WATCH) + ["Logger", "Teleop", "Franka mode", "At init"]
+            self.st_names = {}
+            names = list(WATCH) + ["Hand temp", "Logger", "Teleop", "Franka mode", "At init"]
             for i, name in enumerate(names):
                 dot = QLabel("●")
                 txt = QLabel(name)
@@ -799,6 +959,7 @@ def main(argv=None):
                 grid.addWidget(txt, i, 1)
                 grid.addWidget(val, i, 2)
                 self.st_labels[name] = (dot, val)
+                self.st_names[name] = txt
             r = len(names)
             self.bt_launch_rec = QPushButton("Start recording stack")
             self.bt_launch_tel = QPushButton("Start teleop test")
@@ -809,7 +970,13 @@ def main(argv=None):
             grid.addWidget(self.bt_launch_rec, r, 0, 1, 3)
             grid.addWidget(self.bt_launch_tel, r + 1, 0, 1, 3)
             grid.addWidget(self.bt_launch_stop, r + 2, 0, 1, 3)
-            box.setFixedWidth(230)
+            self.bt_recover = QPushButton("Recover from reflex")
+            self.bt_recover.setStyleSheet("color:#c0392b;font-weight:bold")
+            self.bt_recover.setToolTip("Only during a Franka reflex: pauses teleop, turns the retargeter off and "
+                                       "calls the controller's error recovery.\nThe arm stays where it is.")
+            self.bt_recover.clicked.connect(lambda: self._recover())
+            grid.addWidget(self.bt_recover, r + 3, 0, 1, 3)
+            box.setFixedWidth(265)
             mid.addWidget(box)
 
             # cameras + controls
@@ -889,9 +1056,9 @@ def main(argv=None):
             root.addLayout(mid)
 
             # session log table
-            self.table = QTableWidget(0, 7)
-            self.table.setHorizontalHeaderLabels(["#", "Time", "Status", "File", "MB", "s", "Note"])
-            self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
+            self.table = QTableWidget(0, 8)
+            self.table.setHorizontalHeaderLabels(["#", "Time", "Status", "Mode", "File", "MB", "s", "Note"])
+            self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.Stretch)
             self.table.setEditTriggers(QTableWidget.NoEditTriggers)
             self.table.setMaximumHeight(170)
             root.addWidget(self.table)
@@ -933,6 +1100,25 @@ def main(argv=None):
         def _processed_dir(self):
             return self._raw_dir() + f"_processed_{args.sampling_freq}hz_lzf"
 
+        def _on_mode_changed(self):
+            self.mode = self.cb_mode.currentData()
+            discrete = self.mode == "discrete"
+            self.cb_autostop.setChecked(not discrete and args.run_length > 0)
+            self.st_names["At init"].setText("At start" if discrete else "At init")
+            self.ed_note.setPlaceholderText(
+                "Note for this pick & place, for example: cube 2 from far left to red bin" if discrete else
+                "Note for this run (arena is fixed during the run), for example: arena 3 cm left, 7° cw; "
+                "cube far left")
+            if not discrete and self.init_source == "previous end":
+                self.init_ref = None      # continuous runs always start from the init pose
+                self.init_source = None
+            self.capture_end_at = None
+            self.msg("Mode: " + ("DISCRETE pick & place: press Move to init to start a sequence; Record -> "
+                                 "Resume -> pick & place -> Stop [F6]; the next one starts where this one "
+                                 "ended." if discrete else
+                                 f"CONTINUOUS: Move to init, then Record; auto-stop at {fmt_time(args.run_length)}."))
+            self._update_buttons()
+
         def _open_log(self):
             name = self._dataset()
             if not valid_dataset_name(name):
@@ -950,8 +1136,9 @@ def main(argv=None):
         def _add_table_row(self, row):
             r = self.table.rowCount()
             self.table.insertRow(r)
-            for c, key in enumerate(["index", "time", "status", "file", "size_mb", "duration_s", "note"]):
-                self.table.setItem(r, c, QTableWidgetItem(str(row.get(key, ""))))
+            for c, key in enumerate(["index", "time", "status", "mode", "file", "size_mb", "duration_s", "note"]):
+                text = mode_tag(row) if key == "mode" else str(row.get(key, "") or "")
+                self.table.setItem(r, c, QTableWidgetItem(text))
             self.table.scrollToBottom()
 
         def _update_counts(self):
@@ -963,17 +1150,27 @@ def main(argv=None):
             busy = st in ("starting", "recording", "unsaved", "saving")
             blocked = self.in_reflex or self.franka_mode in FRANKA_BLOCKING
             init_busy = self.init_chain is not None
-            self.bt_init.setEnabled(st == "idle" and not blocked and not init_busy)
+            # also while a stopped recording waits for Save/Discard (e.g. after a reflex): the logger has
+            # stopped, so moving the arm does not change the file. Reflex/user stop: clickable, explains why not.
+            self.bt_init.setEnabled(st in ("idle", "unsaved") and not init_busy and self.recover_chain is None)
             self.bt_resume.setEnabled(st not in ("saving", "starting") and not self.in_reflex
                                       and not init_busy)
             self.bt_pause.setEnabled(st not in ("saving", "starting"))
             self.bt_record.setEnabled(st == "idle" and not blocked and not init_busy
                                       and self.settle is None)
             self.bt_stop.setEnabled(st == "recording")
+            # usable whenever nothing is being recorded: the multipanda controller does not always report
+            # robot_mode 'reflex' (it can show 'move' or go silent), so do not rely on detection only
+            self.bt_recover.setEnabled("recover" in SERVICES and self.recover_chain is None
+                                       and st in ("idle", "unsaved"))
+            needed = self.in_reflex or self.franka_state_lost
+            self.bt_recover.setStyleSheet("background:#c0392b;color:white;font-weight:bold" if needed
+                                          else "color:#c0392b")
             self.bt_save.setEnabled(st == "unsaved")
             self.bt_discard.setEnabled(st == "unsaved")
             launch_running = self.launch_proc is not None
             self.ed_dataset.setEnabled(not busy and not launch_running)
+            self.cb_mode.setEnabled(not busy)
             self.bt_launch_rec.setEnabled(not args.mock and not launch_running)
             self.bt_launch_tel.setEnabled(not args.mock and not launch_running)
             self.bt_launch_stop.setEnabled(launch_running and not busy)
@@ -1017,6 +1214,8 @@ def main(argv=None):
             font.setPixelSize(max(16, pix.height() // 14))
             p.setFont(font)
             text = f"RECORDING {fmt_time(elapsed)}"
+            if self.rec_meta.get("mode") == "discrete":
+                text = f"RECORDING P&P {self.rec_meta['chain']}.{self.rec_meta['step']}  {fmt_time(elapsed)}"
             th = font.pixelSize()
             tw = p.fontMetrics().horizontalAdvance(text) if hasattr(p.fontMetrics(), "horizontalAdvance") \
                 else p.fontMetrics().width(text)
@@ -1044,6 +1243,7 @@ def main(argv=None):
                 ok = st.get(key, False)
                 dot.setStyleSheet(f"color:{colors['ok' if ok else 'down']}")
                 val.setText("ready" if ok else "not found")
+            self._on_temps(st.get("_temps"), colors)
             mode, errors, topic = st.get("_franka", (None, [], None))
             dot, val = self.st_labels["Franka mode"]
             if topic is None:
@@ -1053,12 +1253,29 @@ def main(argv=None):
             elif mode is None:
                 dot.setStyleSheet(f"color:{colors['down']}")
                 val.setText("no data")
+                if self.franka_state_seen and not self.franka_state_lost:
+                    self.franka_state_lost = True
+                    QApplication.beep()
+                    self.msg("FRANKA STATE LOST: no robot state for 2 s.")
+                    self._show_banner("Franka state lost: the controller may have stopped after a reflex. "
+                                      "Press 'Recover from reflex'; if that does not help, restart the "
+                                      "controller on the NUC, then Move to init.", "#c0392b")
+                    self._update_buttons()
             else:
+                self.franka_state_seen = True
+                if self.franka_state_lost:
+                    self.franka_state_lost = False
+                    self.msg(f"Franka state received again (mode: {mode}). Press Move to init.")
+                    if self.banner.text().startswith("Franka state lost"):
+                        self.banner.setVisible(False)
+                    self._update_buttons()
                 dot.setStyleSheet(f"color:{colors[franka_mode_level(mode)]}")
                 val.setText(mode)
                 val.setStyleSheet(f"color:{colors['down']};font-weight:bold"
                                   if mode in FRANKA_BLOCKING else "")
-                val.setToolTip(f"{topic}\nerrors: {', '.join(errors) or 'none'}")
+                cur, last = split_franka_errors(errors)
+                val.setToolTip(f"{topic}\ncurrent errors: {', '.join(cur) or 'none'}"
+                               f"\nlast motion stopped by: {', '.join(last) or '-'}")
             try:
                 free = shutil.disk_usage(storage if os.path.isdir(storage) else os.path.expanduser("~")).free / 1e9
                 col = "#c0392b" if free < 5 else "#e67e22" if free < 20 else ""
@@ -1067,10 +1284,54 @@ def main(argv=None):
             except OSError:
                 pass
 
+        def _on_temps(self, temps, colors):
+            level, mx, hot = motor_temp_status(temps, args.temp_warn, args.temp_crit)
+            dot, val = self.st_labels["Hand temp"]
+            if level == "none":
+                dot.setStyleSheet("color:#888")
+                val.setText("no data")
+                val.setToolTip(f"No temperatures on {TEMP_TOPIC} (hand driver not running or older version)")
+            else:
+                hottest = motor_temp_status(temps, -1e9, 1e9)[2][0][0]
+                dot.setStyleSheet(f"color:{colors[{'ok': 'ok', 'warn': 'slow', 'hot': 'down'}[level]]}")
+                val.setText(f"{mx:.0f} °C")
+                val.setStyleSheet(f"color:{colors['down']};font-weight:bold" if level == "hot" else "")
+                val.setToolTip(f"hottest: {hottest}\n>= {args.temp_warn:g} °C: {fmt_hot(hot, 17) or 'none'}")
+            # log when a motor first passes the warning threshold, or the list of hot motors grows
+            if level in ("warn", "hot") and (self.temp_level not in ("warn", "hot")
+                                            or {n for n, _ in hot} - {n for n, _ in self._temp_logged}):
+                self.msg(f"Hand motors >= {args.temp_warn:g} °C: {fmt_hot(hot)}")
+                self._temp_logged = hot
+            elif level in ("ok", "none"):
+                self._temp_logged = []
+            self.temp_level = level
+            # critical: red banner + new recordings blocked, cleared 3 °C below the limit
+            if level == "hot":
+                crit = [(n, t) for n, t in hot if t >= args.temp_crit]
+                if not self.temp_hot:
+                    QApplication.beep()
+                    self.msg(f"HAND MOTORS HOT (>= {args.temp_crit:g} °C): {fmt_hot(crit)}. "
+                             "New recordings are blocked until they cool down.")
+                self.temp_hot = crit
+                self._show_banner(f"Hand motors hot: {fmt_hot(crit)} (rated max 70 °C). "
+                                  "Pause teleop and let the hand cool down; Record is blocked.", "#c0392b")
+                self._update_buttons()
+            elif self.temp_hot and (mx is None or mx < args.temp_crit - 3):
+                self.temp_hot = []
+                self.msg(f"Hand motors cooled down (max {mx:.0f} °C)." if mx is not None
+                         else "Hand motor temperatures no longer received.")
+                if self.banner.text().startswith("Hand motors hot"):
+                    self.banner.setVisible(False)
+                self._update_buttons()
+
         def _on_service_done(self, tag, ok, message):
             self.msg(f"{tag}: {'ok' if ok else 'FAILED'} {message}")
             if tag.startswith("init/") or tag == "move2init":
                 self._init_chain_step(tag, ok, message)
+                self._update_buttons()
+                return
+            if tag.startswith("recover"):
+                self._recover_step(tag, ok, message)
                 self._update_buttons()
                 return
             if tag == "start_rec":
@@ -1089,6 +1350,12 @@ def main(argv=None):
                 self.state = "unsaved" if ok else "recording"
                 if ok:  # same as keyboard_runner: pause the teleop after stopping
                     self._pause(quiet=True)
+                    if self.rec_meta.get("mode") == "discrete":
+                        # the arm holds where the pick & place ended; store that pose as the next
+                        # start once it has settled
+                        self.init_ref = None
+                        self.init_source = None
+                        self.capture_end_at = time.monotonic() + 1.5
             elif tag == "save_rec":
                 if ok:
                     self.pending_since = time.monotonic()
@@ -1205,7 +1472,19 @@ def main(argv=None):
             if (self.settle is None and self.init_chain is None and self.banner.isVisible()
                     and self.banner.text().startswith("Moving to the initial pose")):
                 self.banner.setVisible(False)   # move was cancelled (e.g. Resume) without a result
+            if self.capture_end_at is not None and time.monotonic() >= self.capture_end_at:
+                self.capture_end_at = None
+                if pose is not None and self.mode == "discrete":
+                    self.init_ref = (np.array(pose[0], float), np.array(pose[1], float))
+                    self.init_source = "previous end"
+                    self.msg("Next pick & place starts here: "
+                             + " ".join(f"{v:.3f}" for v in list(pose[0]) + list(pose[1])))
             dot, val = self.st_labels["At init"]
+            if self.capture_end_at is not None:
+                self.at_init = (None, 0.0, 0.0)
+                dot.setStyleSheet("color:#e67e22")
+                val.setText("storing end pose…")
+                return
             if self.init_chain is not None:
                 self.at_init = (None, 0.0, 0.0)
                 dot.setStyleSheet("color:#e67e22")
@@ -1228,9 +1507,15 @@ def main(argv=None):
                 self.at_init = (ok, dpos, dang)
                 dot.setStyleSheet(f"color:{'#27ae60' if ok else '#c0392b'}")
                 val.setText(f"{'yes' if ok else 'no'} {dpos * 100:.1f} cm {dang:.0f}°")
+                val.setToolTip("reference: where the last pick & place ended" if self.init_source == "previous end"
+                               else "reference: the teleop node's initial pose")
 
         # ---------- Franka reflex ----------
         def _on_franka(self, mode, errors):
+            current, last = split_franka_errors(errors)
+            if last and last != self.franka_last_errors:
+                self.msg(f"Franka: the last motion was stopped by: {', '.join(last)}")
+            self.franka_last_errors, self.franka_current_errors = last, current
             if mode != self.franka_mode:
                 was_stopped = self.franka_mode == "user_stopped"
                 self.franka_mode = mode
@@ -1268,7 +1553,7 @@ def main(argv=None):
                 self.banner.setText(
                     f"Franka reflex{when}: the arm stopped. Recording was stopped and teleop paused.\n"
                     f"Errors: {', '.join(errors) or 'unknown'}\n"
-                    "Recover the robot with your team's procedure, then press Move to init.")
+                    "Free the hand if it presses on something, press 'Recover from reflex', then Move to init.")
                 self.banner.setStyleSheet("background:#c0392b;color:white;padding:8px;"
                                           "border-radius:6px;font-weight:bold")
                 self.banner.setVisible(True)
@@ -1299,7 +1584,8 @@ def main(argv=None):
             row = self.log.add(status=status, file=os.path.basename(path) if path else "",
                                size_mb=size, duration_s=f"{self.rec_duration:.0f}",
                                dataset=self._dataset(), color=self.cb_color.currentText(),
-                               operator=self.ed_operator.text(), note=self.pending_note)
+                               operator=self.ed_operator.text(), note=self.pending_note,
+                               **self.rec_meta)
             self._add_table_row(row)
             self._update_counts()
             self.ed_note.clear()
@@ -1316,8 +1602,77 @@ def main(argv=None):
                 return f"The Franka is {FRANKA_BLOCKING[self.franka_mode]}. Release it first."
             return None
 
+        def _recover(self):
+            if self.recover_chain is not None or "recover" not in SERVICES or self.state not in ("idle", "unsaved"):
+                return
+            if self.in_reflex or self.franka_state_lost:
+                detected = ""
+            else:
+                cur = ", ".join(self.franka_current_errors) or "none"
+                last = ", ".join(self.franka_last_errors)
+                detected = (f"The robot reports mode '{self.franka_mode or 'unknown'}' and current errors: {cur}."
+                            + (f"\nThe last motion was stopped by: {last} (an old error; it stays listed "
+                               "until the next motion error)." if last else "")
+                            + "\nIf the robot shows no current error, recovery is not needed: if the arm does "
+                              "not move, check that teleop runs (Teleop row) and press Move to init.\n\n"
+                              "Run the error recovery anyway?\n\n")
+            r = QMessageBox.question(
+                self, "Recover from reflex",
+                detected +
+                "Teleop is paused and the retargeter turned off, then the Franka error recovery is called.\n"
+                "The arm is re-enabled where it stands; it does not follow the glove.\n\n"
+                "Is the hand free (not pressing on the table or a cube) and is someone at the "
+                "emergency stop?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+            self.recover_chain = "pause"
+            self.msg("Recovering from the reflex: pausing teleop first…")
+            self._update_buttons()
+            self.node.call("pause", Trigger.Request(), "recover/pause")
+            QTimer.singleShot(15000, self._recover_timeout)
+
+        def _recover_timeout(self):
+            if self.recover_chain is None:
+                return
+            step, self.recover_chain = self.recover_chain, None
+            QApplication.beep()
+            self.msg(f"ERROR RECOVERY: no answer within 15 s (step: {step}).")
+            QMessageBox.warning(self, "Recovery not confirmed",
+                                f"No answer within 15 s (step: {step}).\n\n"
+                                "Check the controller on the NUC (restart it if needed), then try again.")
+            self._update_buttons()
+
+        def _recover_step(self, tag, ok, message):
+            """pause -> retargeter off -> error recovery, each after the previous answered."""
+            if self.recover_chain is None:
+                return
+            if tag == "recover/pause":
+                # pause can only fail when teleop is not running or not ready; then nothing commands the arm
+                if ok:
+                    self.teleop_active = False
+                else:
+                    self.msg(f"Note: pause not confirmed ({message or 'teleop not running'}); continuing.")
+                self.recover_chain = "retargeter"
+                self.node.call("retargeter", SetBool.Request(data=False), "recover/retargeter off")
+            elif tag == "recover/retargeter off":
+                self.recover_chain = "recover"
+                self.node.call("recover", ErrorRecovery.Request(), "recover")
+            elif tag == "recover":
+                self.recover_chain = None
+                if ok:
+                    self.msg("Error recovery done. Press Move to init before the next run.")
+                else:
+                    QApplication.beep()
+                    self.msg(f"ERROR RECOVERY FAILED: {message or 'no details'}")
+                    QMessageBox.warning(
+                        self, "Recovery failed",
+                        f"The Franka error recovery failed:\n{message or 'no details'}\n\n"
+                        "Check that nothing presses on the hand and try again. If it keeps failing, "
+                        "restart the controller on the NUC.")
+
         def _move_init(self):
-            if self.state != "idle" or self.init_chain is not None:
+            if self.state not in ("idle", "unsaved") or self.init_chain is not None or self.recover_chain is not None:
                 return
             why = self._blocked_reason()
             if why:
@@ -1331,11 +1686,12 @@ def main(argv=None):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if r != QMessageBox.Yes:
                 return
-            if self.init_source != "configured":
+            if self.init_source != "configured" or self.mode == "discrete":
                 self.init_ref = None      # never keep a reference from an earlier move
                 self.init_source = None
             self.settle = None
             self.last_init_fail = None
+            self.capture_end_at = None
             if not self.in_reflex:
                 self.banner.setVisible(False)
             self.init_chain = "pause"
@@ -1365,9 +1721,23 @@ def main(argv=None):
             if why:
                 QMessageBox.warning(self, "Franka stopped", why)
                 return
+            if self.temp_hot:
+                QMessageBox.warning(self, "Hand motors hot",
+                                    f"Hand motors at or above {args.temp_crit:g} °C: {fmt_hot(self.temp_hot)}.\n\n"
+                                    "Pause teleop and let the hand cool down. Record is possible again "
+                                    f"below {args.temp_crit - 3:g} °C.")
+                return
             at, dpos, dang = self.at_init
+            from_prev = self.mode == "discrete" and self.init_source == "previous end"
             if at is not True:
-                if self.init_chain is not None or self.settle is not None:
+                if self.capture_end_at is not None:
+                    why = "Waiting for the arm to stop after the last pick & place (about 1.5 s)."
+                elif from_prev and at is False:
+                    why = (f"The arm moved {dpos * 100:.1f} cm / {dang:.0f}° since the last pick & place ended "
+                           f"(allowed: {args.init_tol_cm:g} cm, {args.init_tol_deg:g}°).\n\n"
+                           "In discrete mode the next pick & place starts exactly where the previous one "
+                           "stopped. Press Move to init to start a new sequence.")
+                elif self.init_chain is not None or self.settle is not None:
                     why = "The arm is still moving to the initial pose. Wait until it stops."
                 elif self.init_ref is None and self.last_init_fail:
                     why = (f"The last Move to init was not confirmed:\n{self.last_init_fail}\n\n"
@@ -1394,6 +1764,14 @@ def main(argv=None):
                     return
             if not self.teleop_active:
                 self.msg("Note: teleop was not resumed from this GUI (press Resume first if needed).")
+            if self.mode == "discrete":
+                chain, step = discrete_numbering(not from_prev, *last_chain_step(self.log.rows))
+                self.rec_meta = {"mode": "discrete", "chain": str(chain), "step": str(step),
+                                 "start": "previous end" if from_prev else "init"}
+                self.msg(f"Pick & place {chain}.{step} (start: {self.rec_meta['start']}). "
+                         "Press Stop [F6] after placing.")
+            else:
+                self.rec_meta = {"mode": "continuous", "chain": "", "step": "", "start": "init"}
             self.state = "starting"  # blocks double clicks until the service answers
             self._update_buttons()
             self.node.call("start_rec", Trigger.Request(), "start_rec")

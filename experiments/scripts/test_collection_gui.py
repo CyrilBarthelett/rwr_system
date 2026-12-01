@@ -140,6 +140,80 @@ class FrankaMode(unittest.TestCase):
         msg = types.SimpleNamespace(robot_mode=5, current_errors=errs)
         self.assertEqual(cg.franka_state_summary(msg), ("user_stopped", ["cartesian_reflex"]))
 
+    def test_last_motion_errors_kept_apart(self):
+        def flags(**kw):
+            return types.SimpleNamespace(**kw, get_fields_and_field_types=lambda: {k: "bool" for k in kw})
+        msg = types.SimpleNamespace(robot_mode=2, current_errors=flags(cartesian_reflex=False),
+                                    last_motion_errors=flags(self_collision_avoidance_violation=True))
+        mode, errors = cg.franka_state_summary(msg)
+        self.assertEqual((mode, errors), ("move", ["last: self_collision_avoidance_violation"]))
+        self.assertEqual(cg.split_franka_errors(errors), ([], ["self_collision_avoidance_violation"]))
+        both = types.SimpleNamespace(robot_mode=4, current_errors=flags(cartesian_reflex=True),
+                                     last_motion_errors=flags(cartesian_reflex=True))
+        self.assertEqual(cg.franka_state_summary(both)[1], ["cartesian_reflex"])   # not listed twice
+
+
+class MotorTemps(unittest.TestCase):
+    def test_levels_and_hot_list(self):
+        t = [40.0] * 17
+        self.assertEqual(cg.motor_temp_status(t, 60, 68)[:2], ("ok", 40.0))
+        t[6], t[3] = 62.0, 61.0                      # index_mcp, thumb_mcp
+        level, mx, hot = cg.motor_temp_status(t, 60, 68)
+        self.assertEqual((level, mx), ("warn", 62.0))
+        self.assertEqual(hot, [("index_mcp", 62.0), ("thumb_mcp", 61.0)])   # hottest first
+        t[6] = 69.0
+        self.assertEqual(cg.motor_temp_status(t, 60, 68)[0], "hot")
+        self.assertEqual(cg.fmt_hot([("index_mcp", 69.2)]), "index_mcp 69 °C")
+
+    def test_unread_motors_are_ignored(self):
+        t = [0.0] * 17
+        self.assertEqual(cg.motor_temp_status(t, 60, 68), ("none", None, []))
+        self.assertEqual(cg.motor_temp_status(None, 60, 68), ("none", None, []))
+        t[1] = float("nan"); t[2] = 45.0
+        self.assertEqual(cg.motor_temp_status(t, 60, 68)[:2], ("ok", 45.0))
+
+    def test_joint_names_match_scheme_order(self):
+        import yaml
+        scheme = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src", "viz",
+                              "models", "orcahand_v2", "scheme_orcahand_v2.yaml")
+        names = list(yaml.safe_load(open(scheme))["gc_tendons"])
+        self.assertEqual(names, cg.HAND_JOINTS)
+
+
+class RecordingModes(unittest.TestCase):
+    def test_discrete_numbering(self):
+        self.assertEqual(cg.discrete_numbering(True, 0, 0), (1, 1))     # first ever, from init
+        self.assertEqual(cg.discrete_numbering(False, 1, 1), (1, 2))    # continues the chain
+        self.assertEqual(cg.discrete_numbering(False, 1, 4), (1, 5))
+        self.assertEqual(cg.discrete_numbering(True, 1, 5), (2, 1))     # Move to init -> new chain
+        self.assertEqual(cg.discrete_numbering(False, 0, 0), (1, 1))    # no chain yet
+
+    def test_last_chain_step_and_tag(self):
+        rows = [{"mode": "continuous", "chain": "", "step": ""},
+                {"mode": "discrete", "chain": "1", "step": "1"},
+                {"mode": "discrete", "chain": "1", "step": "2"},
+                {"mode": "discrete", "chain": "2", "step": "1"},
+                {"index": "7"}]                                   # old row without the columns
+        self.assertEqual(cg.last_chain_step(rows), (2, 1))
+        self.assertEqual(cg.mode_tag(rows[2]), "P&P 1.2")
+        self.assertEqual(cg.mode_tag(rows[0]), "cont.")
+        self.assertEqual(cg.mode_tag(rows[4]), "")
+
+    def test_old_session_log_is_upgraded_with_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x_session_log.csv")
+            with open(path, "w") as f:
+                f.write("index,time,status,file,size_mb,duration_s,dataset,color,operator,note\n"
+                        "1,2026-11-30 23:07:21,saved,a.h5,5624.5,60,x,red,,test\n")
+            log = cg.SessionLog(d, "x")
+            self.assertTrue(os.path.isfile(path + ".bak"))
+            self.assertEqual(log.rows[0]["file"], "a.h5")
+            log.add(status="saved", file="b.h5", mode="discrete", chain="1", step="1", start="init")
+            rows = cg.SessionLog(d, "x").rows                      # re-read: consistent header
+            self.assertEqual([r["file"] for r in rows], ["a.h5", "b.h5"])
+            self.assertEqual((rows[0]["note"], rows[0]["mode"]), ("test", ""))
+            self.assertEqual((rows[1]["mode"], rows[1]["step"]), ("discrete", "1"))
+
 
 class Misc(unittest.TestCase):
     def test_pose_distance(self):
