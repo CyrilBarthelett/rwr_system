@@ -35,6 +35,11 @@ class OrcaHandV2:
         """Command joint positions in joint_ids order, in degrees (clamped to the ROMs by orca_core)."""
         self._hand.set_joint_positions(np.asarray(joint_pos_deg, dtype=np.float64))
 
+    def read_temperatures(self):
+        """One bus read -> motor temperatures [deg C] in joint_ids order (0 = motor did not answer)."""
+        temps = np.asarray(self._hand.get_motor_temp(), dtype=np.float32)
+        return temps[self._joint_order]
+
     def read_joint_state(self):
         """One bus read -> (positions [deg], velocities [deg/s]) in joint_ids order."""
         state = self._hand.get_motor_state()

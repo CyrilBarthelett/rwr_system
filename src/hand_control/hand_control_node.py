@@ -53,6 +53,10 @@ class HandControllerNode(Node):
                 0.01, # seconds
                 self.orca_v2_control_cb,  # callback
             )
+            # motor temperatures [deg C], joint_ids order, once per second (one extra bus packet)
+            self.temp_pub = self.create_publisher(
+                Float32MultiArray, f'/{self.chirality}/hand/motor_temperature', 10)
+            self._temp_timer = self.create_timer(1.0, self.orca_v2_temp_cb)
 
         else:
             raise NotImplementedError("Hand name not recognized")
@@ -95,6 +99,15 @@ class HandControllerNode(Node):
         self.joint_velocity_pub.publish(Float32MultiArray(data=np.deg2rad(qd_deg).astype(np.float32)))
 
 
+    def orca_v2_temp_cb(self):
+        """Publish the motor temperatures. A failed read must never stop the hand control."""
+        try:
+            temps = self._hc.read_temperatures()
+        except Exception as e:
+            self.get_logger().warn(f"Motor temperature read failed: {e}", throttle_duration_sec=30.0)
+            return
+        self.temp_pub.publish(Float32MultiArray(data=[float(t) for t in temps]))
+
     def set_torque_enabled_cb(self, request, response):
         """
         Enable or disable torque on the underlying hand controller via a SetBool service.
@@ -123,6 +136,7 @@ class HandControllerNode(Node):
                 # stop reading and commanding before the bus goes away. Without this, an e-stop crashes the node
                 if not self._orca_timer.is_canceled():
                     self._orca_timer.cancel()
+                    self._temp_timer.cancel()
                     self.destroy_subscription(self.joint_angle_sub)
                     self._hc.disconnect()
             else:
