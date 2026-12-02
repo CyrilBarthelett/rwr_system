@@ -38,6 +38,11 @@ import numpy as np
 import h5py
 
 META_SUFFIX = "_meta.h5"
+# The recorded camera frames are RGB (the topic is labelled bgr8, but the pixels are RGB).
+# Packs from before this attribute existed were encoded as if the frames were BGR: their MP4s
+# show red and blue swapped, but restore still gives back the original bytes (same order both ways).
+CHANNEL_ORDER = "rgb"
+PIX_FMT = {"rgb": "rgb24", "bgr": "bgr24"}
 NAMES_DS = "_frame_names"          # dataset inside each image group of the meta file
 ATTR_PREFIX = "_mp4_"              # attributes added to image groups of the meta file
 
@@ -137,12 +142,12 @@ def copy_non_image(src, dst, image_groups):
     src.visititems(visit)
 
 
-def encode(frames_iter, shape, fps, out_file, crf, preset):
-    """Pipe raw frames into ffmpeg (H.264). Bytes go in and come out in the same channel order."""
+def encode(frames_iter, shape, fps, out_file, crf, preset, order=CHANNEL_ORDER):
+    """Pipe raw frames into ffmpeg (H.264). order: channel order of the frames ('rgb' or 'bgr')."""
     h, w, _ = shape
     pix_fmt = "yuv420p" if (h % 2 == 0 and w % 2 == 0) else "yuv444p"
     cmd = ["ffmpeg", "-y", "-loglevel", "error",
-           "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", f"{fps:g}", "-i", "-",
+           "-f", "rawvideo", "-pix_fmt", PIX_FMT[order], "-s", f"{w}x{h}", "-r", f"{fps:g}", "-i", "-",
            "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", pix_fmt,
            "-movflags", "+faststart", out_file]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -159,12 +164,12 @@ def encode(frames_iter, shape, fps, out_file, crf, preset):
     return n
 
 
-def decode(video_file, shape):
-    """Yield the frames of a video as (H, W, 3) uint8 arrays."""
+def decode(video_file, shape, order=CHANNEL_ORDER):
+    """Yield the frames of a video as (H, W, 3) uint8 arrays in the given channel order."""
     h, w, _ = shape
     size = h * w * 3
     cmd = ["ffmpeg", "-loglevel", "error", "-i", video_file,
-           "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+           "-f", "rawvideo", "-pix_fmt", PIX_FMT[order], "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     try:
         while True:
@@ -247,6 +252,7 @@ def pack_file(src_path, out_dir, crf, preset, n_check, force):
                 grp.attrs[ATTR_PREFIX + "frame_shape"] = np.array(shape, dtype=np.int64)
                 grp.attrs[ATTR_PREFIX + "fps"] = fps
                 grp.attrs[ATTR_PREFIX + "crf"] = crf
+                grp.attrs[ATTR_PREFIX + "channel_order"] = CHANNEL_ORDER
                 raw_bytes += len(names) * int(np.prod(shape))
                 video_bytes += os.path.getsize(vid)
                 print(f"  {stem}: {g}  {len(names)} frames @ {fps:g} fps -> "
@@ -348,9 +354,11 @@ def restore_file(meta_path, out_dir, force):
             names = [n.decode() if isinstance(n, bytes) else str(n) for n in grp[NAMES_DS][()]]
             shape = tuple(int(v) for v in grp.attrs[ATTR_PREFIX + "frame_shape"])
             vid = os.path.join(in_dir, str(grp.attrs[ATTR_PREFIX + "file"]))
+            # old packs have no channel_order: they were written as bgr24 and must be read back the same way
+            order = str(grp.attrs.get(ATTR_PREFIX + "channel_order", "bgr"))
             out_grp = dst.require_group(g)
             n = 0
-            for name, frame in zip(names, decode(vid, shape)):
+            for name, frame in zip(names, decode(vid, shape, order)):
                 out_grp.create_dataset(name, data=frame)
                 n += 1
             if n != len(names):
