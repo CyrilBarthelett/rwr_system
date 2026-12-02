@@ -1023,7 +1023,7 @@ def main(argv=None):
             right.addLayout(cams)
 
             ctl = QHBoxLayout()
-            self.bt_init = QPushButton("Move to init")
+            self.bt_init = QPushButton("Move to init [F1]")
             self.bt_resume = QPushButton("Resume teleop [F3]")
             self.bt_pause = QPushButton("Pause teleop [F2]")
             self.bt_record = QPushButton("● Record [F5]")
@@ -1044,7 +1044,7 @@ def main(argv=None):
             self.bt_save.clicked.connect(lambda: self._save())
             self.bt_discard.clicked.connect(lambda: self._discard())
             self.shortcuts = []
-            for key, fn in (("F3", self._resume), ("F2", self._pause), ("F5", self._record),
+            for key, fn in (("F1", self._move_init), ("F3", self._resume), ("F2", self._pause), ("F5", self._record),
                             ("F6", self._stop), ("F9", self._save), ("F10", self._discard)):
                 sc = QShortcut(QKeySequence(key), self)
                 sc.activated.connect(lambda f=fn: f())
