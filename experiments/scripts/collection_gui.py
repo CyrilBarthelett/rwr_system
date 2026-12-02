@@ -80,8 +80,8 @@ def parse_args(argv=None):
                    help="max orientation difference from the initial pose to allow Record (degrees); "
                         "10 because the Franka controller stops a repeatable ~6-7 deg short of the init "
                         "orientation with the ORCA hand")
-    p.add_argument("--run-length", type=float, default=60.0,
-                   help="automatic stop after this many seconds of recording (default 60 = 1:00; 0 = off)")
+    p.add_argument("--run-length", type=float, default=30.0,
+                   help="automatic stop after this many seconds of recording (default 30 = 0:30, like an evaluation run; 0 = off)")
     p.add_argument("--mode", choices=["continuous", "discrete"], default="continuous",
                    help="continuous: 1-minute runs from the init pose (auto-stop). discrete: one pick & place "
                         "per recording, each starting where the previous one ended (default continuous)")
@@ -362,7 +362,24 @@ def newest_file(paths):
     return max(paths, key=os.path.getmtime) if paths else None
 
 
-MODES = {"continuous": "Continuous (1 min)", "discrete": "Discrete (pick & place)"}
+def last_demo_file(raw_dir, processed_dir):
+    """The file of the last recorded demo: its synchronized version if it is up to date, else the raw one.
+
+    Raw files are named by timestamp, so the last one by name is the last demo. syncronize_data.py numbers
+    its outputs by the sorted position of the raw files ({idx:04d}.h5), and writes them in parallel, so
+    the newest output by mtime is not the last demo."""
+    raw = sorted(p for p in list_h5(raw_dir) if os.path.isfile(p))
+    if not raw:
+        return newest_file(list_h5(processed_dir))
+    last = raw[-1]
+    proc = os.path.join(processed_dir, f"{len(raw) - 1:04d}.h5")
+    if (len(list_h5(processed_dir)) == len(raw) and os.path.isfile(proc)
+            and os.path.getmtime(proc) >= os.path.getmtime(last)):
+        return proc
+    return last
+
+
+MODES = {"continuous": "Continuous (30 s)", "discrete": "Discrete (pick & place)"}
 
 
 def discrete_numbering(start_at_init, last_chain, last_step):
@@ -1892,10 +1909,11 @@ def main(argv=None):
                             "--cfg_file", cfg], "sync")
 
         def _inspect(self):
-            f = newest_file(list_h5(self._processed_dir())) or newest_file(list_h5(self._raw_dir()))
+            f = last_demo_file(self._raw_dir(), self._processed_dir())
             if not f:
                 self.msg("no .h5 file to inspect")
                 return
+            self.msg(f"Inspecting {f}")
             script = os.path.join(args.ws, "src", "rwr_system", "experiments", "scripts",
                                   "inspect_demonstration.py")
             out = os.path.join(args.ws, "work", f"preview_{self._dataset()}")

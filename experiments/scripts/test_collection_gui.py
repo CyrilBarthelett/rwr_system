@@ -244,5 +244,39 @@ class Misc(unittest.TestCase):
         self.assertEqual(cg.fmt_time(185), "03:05")
 
 
+class LastDemo(unittest.TestCase):
+    def _touch(self, path, mtime):
+        open(path, "w").close()
+        os.utime(path, (mtime, mtime))
+
+    def test_picks_last_raw_by_name_and_its_processed_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw, proc = os.path.join(d, "raw"), os.path.join(d, "raw_processed_10hz_lzf")
+            os.makedirs(raw), os.makedirs(proc)
+            for i, name in enumerate(["20261202_100000", "20261202_110000", "20261202_120000"]):
+                self._touch(os.path.join(raw, name + ".h5"), 1000 + i)
+            # parallel sync: 0000 finished last, so the newest mtime is not the last demo
+            for i, t in [(0, 2003), (1, 2001), (2, 2002)]:
+                self._touch(os.path.join(proc, f"{i:04d}.h5"), t)
+            self.assertEqual(cg.last_demo_file(raw, proc), os.path.join(proc, "0002.h5"))
+
+    def test_raw_recorded_after_sync_is_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw, proc = os.path.join(d, "raw"), os.path.join(d, "proc")
+            os.makedirs(raw), os.makedirs(proc)
+            self._touch(os.path.join(raw, "20261202_100000.h5"), 1000)
+            self._touch(os.path.join(proc, "0000.h5"), 2000)
+            self._touch(os.path.join(raw, "20261202_110000.h5"), 3000)   # new demo, not synced yet
+            self.assertEqual(cg.last_demo_file(raw, proc), os.path.join(raw, "20261202_110000.h5"))
+
+    def test_only_processed_or_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw, proc = os.path.join(d, "raw"), os.path.join(d, "proc")
+            os.makedirs(proc)
+            self.assertIsNone(cg.last_demo_file(raw, proc))
+            self._touch(os.path.join(proc, "0000.h5"), 1000)
+            self.assertEqual(cg.last_demo_file(raw, proc), os.path.join(proc, "0000.h5"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
